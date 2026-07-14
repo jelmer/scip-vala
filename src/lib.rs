@@ -9,6 +9,7 @@
 
 mod indexer;
 pub mod symbol;
+mod tokens;
 
 use std::path::{Path, PathBuf};
 

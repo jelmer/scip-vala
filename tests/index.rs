@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use scip::types::{symbol_information::Kind, Document, SymbolRole};
+use scip::types::{symbol_information::Kind, Document, SymbolRole, SyntaxKind};
 use scip_vala::{index_contents, Options, ProjectPackage};
 use vala::Profile;
 
@@ -58,13 +58,22 @@ class Counter {
     assert_eq!(doc.language, "Vala");
     assert_eq!(doc.relative_path, "counter.vala");
 
+    // A definition's range covers just the name; the declaration span goes in
+    // enclosing_range.
     let defs = defs(&doc);
-    assert!(defs.contains(&("scip-vala vala test 0 Counter#", vec![0, 0, 0, 13])));
-    assert!(defs.contains(&("scip-vala vala test 0 Counter#count.", vec![1, 4, 1, 20])));
+    assert!(defs.contains(&("scip-vala vala test 0 Counter#", vec![0, 6, 0, 13])));
+    assert!(defs.contains(&("scip-vala vala test 0 Counter#count.", vec![1, 15, 1, 20])));
     assert!(defs.contains(&(
         "scip-vala vala test 0 Counter#increment().",
-        vec![2, 4, 2, 25]
+        vec![2, 16, 2, 25]
     )));
+
+    let counter = doc
+        .occurrences
+        .iter()
+        .find(|o| o.symbol == "scip-vala vala test 0 Counter#")
+        .expect("Counter definition");
+    assert_eq!(counter.enclosing_range, vec![0, 0, 0, 13]);
 }
 
 #[test]
@@ -110,7 +119,7 @@ namespace N {
         .collect();
     assert_eq!(foo.len(), 1, "Foo defined exactly once: {defs:?}");
 
-    assert!(defs.contains(&("scip-vala vala test 0 N/", vec![0, 0, 0, 11])));
+    assert!(defs.contains(&("scip-vala vala test 0 N/", vec![0, 10, 0, 11])));
 }
 
 #[test]
@@ -249,6 +258,314 @@ public class Gadget {
     assert_eq!(
         kind_of("scip-vala vala test 0 Gadget#changed()."),
         Some(Kind::Event)
+    );
+}
+
+/// The syntax kind of the first occurrence of `sym` playing the given role.
+fn syntax_kind_of(doc: &Document, sym: &str, definition: bool) -> SyntaxKind {
+    doc.occurrences
+        .iter()
+        .find(|o| {
+            o.symbol == sym && (o.symbol_roles & SymbolRole::Definition as i32 != 0) == definition
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no {} occurrence of {sym}",
+                if definition {
+                    "definition"
+                } else {
+                    "reference"
+                }
+            )
+        })
+        .syntax_kind
+        .enum_value_or_default()
+}
+
+#[test]
+fn definitions_carry_syntax_kinds() {
+    let src = "\
+namespace N {
+    public enum Direction {
+        NORTH
+    }
+    public class Gadget {
+        public const int LIMIT = 10;
+        public int level { get; set; }
+        public int count;
+        public signal void changed ();
+        public void run () {
+        }
+    }
+}
+";
+    let doc = index_one("kinds.vala", src);
+    let def = |sym: &str| syntax_kind_of(&doc, sym, true);
+
+    assert_eq!(
+        def("scip-vala vala test 0 N/"),
+        SyntaxKind::IdentifierNamespace
+    );
+    assert_eq!(
+        def("scip-vala vala test 0 N/Gadget#"),
+        SyntaxKind::IdentifierType
+    );
+    assert_eq!(
+        def("scip-vala vala test 0 N/Direction#"),
+        SyntaxKind::IdentifierType
+    );
+    // Methods and signals get the definition-specific function kind.
+    assert_eq!(
+        def("scip-vala vala test 0 N/Gadget#run()."),
+        SyntaxKind::IdentifierFunctionDefinition
+    );
+    assert_eq!(
+        def("scip-vala vala test 0 N/Gadget#changed()."),
+        SyntaxKind::IdentifierFunctionDefinition
+    );
+    assert_eq!(
+        def("scip-vala vala test 0 N/Gadget#LIMIT."),
+        SyntaxKind::IdentifierConstant
+    );
+    assert_eq!(
+        def("scip-vala vala test 0 N/Direction#NORTH."),
+        SyntaxKind::IdentifierConstant
+    );
+    // Fields and properties are plain identifiers.
+    assert_eq!(
+        def("scip-vala vala test 0 N/Gadget#count."),
+        SyntaxKind::Identifier
+    );
+    assert_eq!(
+        def("scip-vala vala test 0 N/Gadget#level."),
+        SyntaxKind::Identifier
+    );
+}
+
+#[test]
+fn references_get_the_reference_flavoured_syntax_kind() {
+    // A call site must be IdentifierFunction, not IdentifierFunctionDefinition:
+    // SCIP distinguishes the two and the definition variant is reserved for the
+    // declaration.
+    let src = "\
+public class Runner {
+    public int n;
+    public void go () {
+    }
+    public void start () {
+        this.go ();
+        this.n = 1;
+    }
+}
+";
+    let doc = index_one("runner.vala", src);
+
+    assert_eq!(
+        syntax_kind_of(&doc, "scip-vala vala test 0 Runner#go().", false),
+        SyntaxKind::IdentifierFunction
+    );
+    assert_eq!(
+        syntax_kind_of(&doc, "scip-vala vala test 0 Runner#go().", true),
+        SyntaxKind::IdentifierFunctionDefinition
+    );
+    assert_eq!(
+        syntax_kind_of(&doc, "scip-vala vala test 0 Runner#n.", false),
+        SyntaxKind::Identifier
+    );
+}
+
+/// Occurrences carrying no symbol: the lexical highlights from the scanner.
+fn lexical(doc: &Document) -> Vec<(SyntaxKind, Vec<i32>)> {
+    doc.occurrences
+        .iter()
+        .filter(|o| o.symbol.is_empty())
+        .map(|o| (o.syntax_kind.enum_value_or_default(), o.range.clone()))
+        .collect()
+}
+
+#[test]
+fn keywords_literals_and_punctuation_are_highlighted() {
+    let src = "\
+public class Lex {
+    public void go () {
+        int n = 42;
+        string s = \"hi\";
+        bool b = true;
+    }
+}
+";
+    let doc = index_one("lex.vala", src);
+    let lex = lexical(&doc);
+    let kinds: Vec<SyntaxKind> = lex.iter().map(|(k, _)| *k).collect();
+
+    // `public` on line 1 survives: it sits outside the (name-only) definition
+    // range, which is the whole point of narrowing those.
+    assert!(
+        lex.contains(&(SyntaxKind::Keyword, vec![0, 0, 0, 6])),
+        "expected `public` keyword, got {lex:?}"
+    );
+    assert!(
+        lex.contains(&(SyntaxKind::Keyword, vec![0, 7, 0, 12])),
+        "expected `class` keyword, got {lex:?}"
+    );
+
+    assert!(kinds.contains(&SyntaxKind::NumericLiteral), "{lex:?}");
+    assert!(kinds.contains(&SyntaxKind::StringLiteral), "{lex:?}");
+    assert!(kinds.contains(&SyntaxKind::BooleanLiteral), "{lex:?}");
+    assert!(kinds.contains(&SyntaxKind::PunctuationBracket), "{lex:?}");
+    assert!(kinds.contains(&SyntaxKind::PunctuationDelimiter), "{lex:?}");
+    assert!(kinds.contains(&SyntaxKind::IdentifierOperator), "{lex:?}");
+
+    // The scanner must not emit bare identifiers: those are the semantic pass's,
+    // and two occurrences on one range would carry conflicting kinds.
+    assert!(
+        !kinds.contains(&SyntaxKind::Identifier),
+        "scanner leaked an identifier: {lex:?}"
+    );
+}
+
+#[test]
+fn definition_range_is_the_name_not_the_type() {
+    // `public int count;` has an identifier token for the type as well as the
+    // name, and the type comes first. The definition must land on `count`.
+    let src = "\
+class Box {
+    public int count;
+}
+";
+    let doc = index_one("box.vala", src);
+
+    let count = doc
+        .occurrences
+        .iter()
+        .find(|o| o.symbol == "scip-vala vala test 0 Box#count.")
+        .expect("count definition");
+    // `count` starts at column 15, not column 11 where `int` starts.
+    assert_eq!(count.range, vec![1, 15, 1, 20]);
+    assert_eq!(count.enclosing_range, vec![1, 4, 1, 20]);
+}
+
+#[test]
+fn synthesised_symbols_are_not_indexed() {
+    // libvala gives `int p { get; set; }` a backing field `_p` that appears
+    // nowhere in the source. It has no name to navigate to, and indexing it used
+    // to emit the whole declaration span -- which then overlapped the property's
+    // own occurrences and swallowed the `public`/`get`/`set` keywords.
+    let src = "\
+class C {
+    public int p { get; set; }
+}
+";
+    let doc = index_one("prop.vala", src);
+
+    let syms = def_symbols(&doc);
+    assert!(
+        !syms.iter().any(|s| s.ends_with("C#_p.")),
+        "backing field should not be indexed: {syms:?}"
+    );
+    assert!(syms.contains(&"scip-vala vala test 0 C#p."), "{syms:?}");
+
+    // No occurrence may be nested inside another: a range covering a token would
+    // mean two conflicting kinds on one span.
+    let ranges: Vec<&Vec<i32>> = doc.occurrences.iter().map(|o| &o.range).collect();
+    for (i, a) in ranges.iter().enumerate() {
+        for b in ranges.iter().skip(i + 1) {
+            let overlaps = (a[0], a[1]) < (b[2], b[3]) && (b[0], b[1]) < (a[2], a[3]) && a != b;
+            assert!(!overlaps, "overlapping occurrences: {a:?} and {b:?}");
+        }
+    }
+
+    // The property's own keywords survive.
+    let lex = lexical(&doc);
+    assert!(
+        lex.contains(&(SyntaxKind::Keyword, vec![1, 4, 1, 10])),
+        "expected `public` keyword, got {lex:?}"
+    );
+}
+
+#[test]
+fn occurrences_are_in_document_order() {
+    let src = "\
+public class Ord {
+    public int a;
+    public int b;
+}
+";
+    let doc = index_one("ord.vala", src);
+    let ranges: Vec<&Vec<i32>> = doc.occurrences.iter().map(|o| &o.range).collect();
+    let mut sorted = ranges.clone();
+    sorted.sort();
+    assert_eq!(ranges, sorted, "occurrences must be sorted by position");
+}
+
+#[test]
+fn enum_values_and_error_codes_get_definitions() {
+    // Enum members and error codes reach the indexer through their own visitor
+    // hooks; without them these declarations had references pointing at a
+    // definition that was never recorded.
+    let src = "\
+public enum Direction {
+    NORTH
+}
+public errordomain MyError {
+    BAD
+}
+";
+    let doc = index_one("members.vala", src);
+    let defs = def_symbols(&doc);
+
+    assert!(
+        defs.contains(&"scip-vala vala test 0 Direction#NORTH."),
+        "enum value definition missing: {defs:?}"
+    );
+    assert!(
+        defs.contains(&"scip-vala vala test 0 MyError#"),
+        "error domain definition missing: {defs:?}"
+    );
+    assert!(
+        defs.contains(&"scip-vala vala test 0 MyError#BAD."),
+        "error code definition missing: {defs:?}"
+    );
+
+    let kind_of = |sym: &str| {
+        doc.symbols
+            .iter()
+            .find(|s| s.symbol == sym)
+            .map(|s| s.kind.enum_value_or_default())
+    };
+    assert_eq!(
+        kind_of("scip-vala vala test 0 Direction#NORTH."),
+        Some(Kind::EnumMember)
+    );
+    assert_eq!(
+        kind_of("scip-vala vala test 0 MyError#BAD."),
+        Some(Kind::EnumMember)
+    );
+}
+
+#[test]
+fn error_domain_references_are_typed_and_codes_are_constants() {
+    // Error domains resolve through the type branch and error codes through the
+    // enum-member branch; neither may fall through to UnspecifiedSyntaxKind.
+    let src = "\
+public errordomain MyError {
+    BAD
+}
+public class User {
+    public void go () throws MyError {
+        throw new MyError.BAD (\"x\");
+    }
+}
+";
+    let doc = index_one("err.vala", src);
+
+    assert_eq!(
+        syntax_kind_of(&doc, "scip-vala vala test 0 MyError#", false),
+        SyntaxKind::IdentifierType
+    );
+    assert_eq!(
+        syntax_kind_of(&doc, "scip-vala vala test 0 MyError#BAD.", false),
+        SyntaxKind::IdentifierConstant
     );
 }
 

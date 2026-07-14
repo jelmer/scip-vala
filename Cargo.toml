@@ -5,7 +5,8 @@ description = "SCIP indexer for Vala, built on libvala"
 documentation = "https://docs.rs/scip-vala"
 edition = "2021"
 license = "LGPL-2.1-or-later"
-repository = "https://github.com/jelmer/vala-rs"
+repository = "https://github.com/jelmer/scip-vala"
+homepage = "https://github.com/jelmer/scip-vala"
 authors = ["Jelmer Vernooĳ <jelmer@jelmer.uk>"]
 # scip pulls in protobuf, which requires a newer toolchain.
 rust-version = "1.81"
@@ -21,7 +22,7 @@ name = "scip_vala"
 path = "src/lib.rs"
 
 [dependencies]
-vala = "0.1.1"
+vala = "0.3.0"
 scip = "0.8"
 clap = { version = "4", features = ["derive"] }
 
