@@ -29,7 +29,12 @@ fn main() {
             } else {
                 "ref"
             };
-            println!("  {role} {:?}  {}", occ.range, occ.symbol);
+            println!(
+                "  {role} {:?}  {:?}  {}",
+                occ.range,
+                occ.syntax_kind.enum_value_or_default(),
+                occ.symbol
+            );
         }
 
         println!("\n## symbols");
